@@ -1,0 +1,184 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+
+def _safe_max(values: np.ndarray) -> float:
+    return float(values.max()) if len(values) else 0.0
+
+
+def _safe_mean(values: np.ndarray) -> float:
+    return float(values.mean()) if len(values) else 0.0
+
+
+def _detector_evidence(scores: dict[str, np.ndarray], start: int, end: int) -> dict[str, dict[str, Any]]:
+    evidence = {}
+    for name, score in scores.items():
+        span = score[start : end + 1]
+        threshold = float(np.quantile(score, 0.9))
+        max_score = _safe_max(span)
+        mean_score = _safe_mean(span)
+        active = float(np.max(score)) > 1e-12
+        evidence[name] = {
+            "max": round(max_score, 4),
+            "mean": round(mean_score, 4),
+            "support": bool(active and max_score >= threshold),
+            "support_threshold": round(threshold, 4),
+            "active": bool(active),
+        }
+    return evidence
+
+
+def _channel_evidence(
+    channels: list[str],
+    channel_scores: list[np.ndarray],
+    start: int,
+    end: int,
+) -> dict[str, dict[str, Any]]:
+    rows = {}
+    for channel, score in zip(channels, channel_scores):
+        span = score[start : end + 1]
+        max_score = _safe_max(span)
+        if max_score <= 0:
+            continue
+        rows[channel] = {
+            "max_score": round(max_score, 4),
+            "mean_score": round(_safe_mean(span), 4),
+            "support": bool(max_score >= float(np.quantile(score, 0.9))),
+        }
+    return dict(sorted(rows.items(), key=lambda item: item[1]["max_score"], reverse=True)[:8])
+
+
+def _temporal_context(scores: dict[str, np.ndarray], start: int, end: int) -> dict[str, float]:
+    primary = scores.get("spartan")
+    if primary is None:
+        primary = next(iter(scores.values()))
+    duration = end - start + 1
+    pre_start = max(0, start - duration)
+    post_end = min(len(primary), end + 1 + duration)
+    span = primary[start : end + 1]
+    pre = primary[pre_start:start]
+    post = primary[end + 1 : post_end]
+    if len(span) > 1:
+        x = np.arange(len(span), dtype=float)
+        slope = float(np.polyfit(x, span, 1)[0])
+    else:
+        slope = 0.0
+    return {
+        "duration": float(duration),
+        "pre_event_shift": round(float(span.mean() - pre.mean()), 4) if len(pre) else 0.0,
+        "post_event_shift": round(float(span.mean() - post.mean()), 4) if len(post) else 0.0,
+        "slope": round(slope, 6),
+    }
+
+
+def _severity(confidence: float, detector_support_count: int, duration: int) -> str:
+    if confidence >= 0.75 and detector_support_count >= 3:
+        return "critical" if duration >= 1000 else "warning"
+    if confidence >= 0.5 and detector_support_count >= 2:
+        return "warning"
+    if confidence >= 0.3 or detector_support_count >= 2:
+        return "watch"
+    return "advisory"
+
+
+def build_alert_evidence(
+    alerts: list[dict[str, int | float | str]],
+    scores: dict[str, np.ndarray],
+    channels: list[str],
+    channel_scores: list[np.ndarray],
+) -> list[dict[str, Any]]:
+    evidence_rows = []
+    for idx, alert in enumerate(alerts, start=1):
+        start = int(alert["start"])
+        end = int(alert["end"])
+        duration = end - start + 1
+        detector_rows = _detector_evidence(scores, start, end)
+        channel_rows = _channel_evidence(channels, channel_scores, start, end)
+        support_count = sum(1 for row in detector_rows.values() if row["support"])
+        primary_channel = str(alert.get("primary_channel", "unknown"))
+        confidence = float(alert.get("max_score", 0.0))
+        severity = _severity(confidence, support_count, duration)
+        supporting_detectors = [name for name, row in detector_rows.items() if row["support"]]
+        evidence_rows.append(
+            {
+                "alert_id": f"ALERT-{idx:03d}",
+                "event": {
+                    "start": start,
+                    "end": end,
+                    "duration": duration,
+                    "primary_channel": primary_channel,
+                },
+                "triage": {
+                    "confidence": round(confidence, 4),
+                    "severity": severity,
+                    "supporting_detector_count": support_count,
+                    "supporting_detectors": supporting_detectors,
+                },
+                "detector_evidence": detector_rows,
+                "channel_evidence": channel_rows,
+                "temporal_context": _temporal_context(scores, start, end),
+            }
+        )
+    return evidence_rows
+
+
+def write_alert_evidence(path: Path, evidence: list[dict[str, Any]]) -> None:
+    path.write_text(json.dumps(evidence, indent=2), encoding="utf-8")
+
+
+def write_mission_alert_report(path: Path, evidence: list[dict[str, Any]]) -> None:
+    lines = [
+        "# Mission Alert Triage Report",
+        "",
+        "This report summarizes high-confidence telemetry anomaly alerts generated by the system.",
+        "",
+    ]
+    if not evidence:
+        lines.append("No mission alerts were promoted by the event triage model.")
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return
+
+    for row in evidence:
+        event = row["event"]
+        triage = row["triage"]
+        context = row["temporal_context"]
+        detector_text = ", ".join(triage["supporting_detectors"]) or "none"
+        lines.extend(
+            [
+                f"## {row['alert_id']} - {triage['severity'].upper()}",
+                "",
+                f"- Time range: `{event['start']}` to `{event['end']}`",
+                f"- Duration: `{event['duration']}` samples",
+                f"- Primary channel: `{event['primary_channel']}`",
+                f"- Confidence: `{triage['confidence']}`",
+                f"- Supporting detectors: {detector_text}",
+                f"- Pre-event shift: `{context['pre_event_shift']}`",
+                f"- Post-event shift: `{context['post_event_shift']}`",
+                f"- Score slope: `{context['slope']}`",
+                "",
+                "Top channel evidence:",
+                "",
+            ]
+        )
+        for channel, channel_info in list(row["channel_evidence"].items())[:5]:
+            lines.append(
+                f"- `{channel}`: max `{channel_info['max_score']}`, mean `{channel_info['mean_score']}`"
+            )
+        lines.extend(
+            [
+                "",
+                "Operational note:",
+                "",
+                (
+                    "Review this event as a candidate subsystem anomaly. The alert was promoted because "
+                    "multiple time-series evidence streams and the event triage model indicated abnormal behavior."
+                ),
+                "",
+            ]
+        )
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")

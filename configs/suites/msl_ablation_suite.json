@@ -1,0 +1,37 @@
+{
+  "suite_name": "msl_ablation_suite",
+  "runs": [
+    {
+      "name": "full_system",
+      "config": "configs/system_msl_v2.json"
+    },
+    {
+      "name": "no_kshape",
+      "config": "configs/ablations/msl_no_kshape.json"
+    },
+    {
+      "name": "no_mp",
+      "config": "configs/ablations/msl_no_mp.json"
+    },
+    {
+      "name": "no_iforest",
+      "config": "configs/ablations/msl_no_iforest.json"
+    },
+    {
+      "name": "no_raw",
+      "config": "configs/ablations/msl_no_raw.json"
+    },
+    {
+      "name": "no_dynamic",
+      "config": "configs/ablations/msl_no_dynamic.json"
+    },
+    {
+      "name": "no_spartan",
+      "config": "configs/ablations/msl_no_spartan.json"
+    },
+    {
+      "name": "spartan_only",
+      "config": "configs/ablations/msl_spartan_only.json"
+    }
+  ]
+}
